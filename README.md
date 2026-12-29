@@ -1,6 +1,6 @@
 # y900-bootimg
 
-为已解锁的 Lenovo Y900 组装并写入 96 MiB Android v4 启动分区。要求空 ramdisk、未压缩 ARM64 Image 和内嵌 initramfs。沿用的原厂 VBMeta 无法认证新内核。请另存原厂镜像并准备外部救援。
+为已解锁的 Lenovo Y900 组装并写入 96 MiB Android v4 启动分区。要求空 ramdisk、未压缩 ARM64 Image 和内嵌 initramfs。
 
 ## 使用
 
@@ -25,7 +25,7 @@ backup=/boot/boot.img.bak
 ```
 
 - `template` 支持启动分区、完整 boot.img 或从启动镜像提取的独立 VBMeta。要求包含 boot 哈希描述符。只想从 boot_a 读取时仅修改 template。
-- `device` 仅接受 boot_b 或 boot_a。**写入 boot_a 可能覆盖 Android。**
+- `device` 仅接受 boot_b 或 boot_a。
 - `backup` 指向专用文件，父目录须存在。每次成功备份覆盖上一次，切换目标分区时建议同时更换备份路径。
 - 修改 kernel 路径时同步调整两个钩子的 Target。
 
