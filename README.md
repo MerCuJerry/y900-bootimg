@@ -4,7 +4,9 @@
 
 ## 使用
 
-在本目录用 `makepkg -si` 安装。pacman 安装、升级或降级包含 `boot/Image` 的包后，PostTransaction 钩子调用 `flash`。内核与模块由 linux-y900 和 pacman 管理。
+在本目录用 `makepkg -si` 安装。`android-tools` 将 Python 列为可选依赖，但组装和校验需要的三个工具均由 Python 3 运行，因此本包显式依赖 `python`。
+
+pacman 安装、升级或降级包含 `boot/Image` 的包后，PostTransaction 钩子调用 `flash`。内核与模块由 linux-y900 和 pacman 管理。
 
 - `sudo y900-bootimg backup` 校验并备份当前启动分区。临时文件同步、SHA-256 校验和分区比对成功后，原子替换唯一备份。
 - `sudo y900-bootimg flash` 组装临时镜像并校验。内容相同则跳过。内容变化时先备份，再写入、刷新缓存、回读整分区，与组装时固定的 SHA-256 比对。
@@ -27,10 +29,10 @@ backup=/boot/boot.img.bak
 
 **不要重启。工具不会自动回退。** 检查错误，通过 pacman 降级到已知可用的 linux-y900 包。降级安装会再次触发刷写。确认分区回读校验成功后再重启。
 
-刷写前将备份摘要同步到 `/var/lib/y900-bootimg/pending`，boot_a 使用其下的 `boot_a/pending`。标记存在时拒绝覆盖备份。重刷时校验原备份并从中提取 VBMeta，使用当前安装的 Image 重建镜像。回读成功后清除标记。备份损坏或丢失时停止，勿强行删除标记。
+所有目标共用 `/var/lib/y900-bootimg/pending`。刷写前原子写入目标分区标签和备份 SHA-256。标记存在时拒绝覆盖备份，只有原目标允许重刷。重刷时校验原备份并从中提取 VBMeta，使用当前安装的 Image 重建镜像。回读成功后清除标记。备份损坏或丢失时停止，勿强行删除标记。
 
-从 0.4 升级前先处理旧版未完成的写入。旧版空 pending 标记没有备份摘要，无法直接用于新版恢复。旧版备份目录不自动清理。
+升级前请用旧版完成未结束的刷写。旧标记缺少目标分区或摘要，新版会停止操作并保留原备份。
 
 ## 验证
 
-安装 android-tools 和 Python 3 后用 `bash tests/update.sh` 检查三种模板、镜像结构、单份备份覆盖、写入失败和降级重刷。测试只使用临时文件。
+`validate.py` 仅用于仓库测试，不随包安装。ARM64 PE 节布局等深度检查只在测试时执行。安装 android-tools 和 Python 3 后用 `bash tests/update.sh` 检查三种模板、镜像结构、单份备份覆盖、写入失败和降级重刷。测试只使用临时文件。

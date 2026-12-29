@@ -6,7 +6,6 @@ config=/etc/y900-bootimg.conf
 state=/var/lib/y900-bootimg
 size=100663296
 backup=/boot/boot.img.bak
-validator=/usr/lib/y900-bootimg/validate.py
 
 die() {
     echo "y900-bootimg: $*" >&2
@@ -25,24 +24,57 @@ check_board() {
     grep -Fxzq 'lenovo,y900' /proc/device-tree/compatible || die "unexpected board"
     device=$(realpath -e "$device")
     [[ -b $device && $(blockdev --getsize64 "$device") == "$size" ]] || die "invalid target"
-    local label
-    label=$(lsblk -dnro PARTLABEL "$device")
-    case "$label" in
-        boot_b) ;;
-        boot_a) state=$state/boot_a ;;
-        *) die "expected boot_a or boot_b" ;;
-    esac
+    target=$(lsblk -dnro PARTLABEL "$device")
+    [[ $target == boot_[ab] ]] || die "expected boot_a or boot_b"
 }
 
-validate() {
-    [[ -f $2 ]] || die "missing $1 file: $2"
-    python3 "$validator" "$1" "$2"
+check_kernel() {
+    local length
+    [[ -f $1 ]] || die "missing kernel: $1"
+    length=$(stat -Lc %s "$1")
+    (( length >= 4096 && length <= size - 12288 )) || die "invalid kernel length"
+    [[ $(od -An -j56 -N4 -tx1 "$1" | tr -d '[:space:]') == 41524d64 ]] ||
+        die "expected uncompressed ARM64 Image"
+}
+
+check_avb() {
+    local info=$work/avb-info offset=$2 length=$3 auth aux
+    (( length >= 256 && length <= size )) || die "invalid VBMeta length"
+    read -r auth aux < <(od -An -v --endian=big -tu8 -w16 -j"$((offset + 12))" -N16 "$1")
+    (( auth >= 0 && auth <= length && aux >= 0 && aux <= length &&
+       auth % 64 == 0 && aux % 64 == 0 && 256 + auth + aux == length )) ||
+        die "invalid VBMeta extent"
+    avbtool info_image --image "$1" > "$info" || die "invalid VBMeta"
+    [[ $(grep -Ec '^ +Hash descriptor:$' "$info") == 1 ]] || die "expected one hash descriptor"
+    grep -A3 -E '^ +Hash descriptor:$' "$info" |
+        grep -E '^ +Partition Name: +boot$' >/dev/null || die "expected boot hash descriptor"
+}
+
+check_boot() {
+    local -a header
+    local original offset length signature end
+    [[ $(stat -Lc %s "$1") == "$size" ]] || die "invalid boot image size"
+    [[ $(head -c 8 "$1") == ANDROID! ]] || die "invalid boot magic"
+    # Boot v4 stores little-endian lengths. AVB footer offsets are big-endian.
+    read -ra header < <(od -An -v --endian=little -tu4 -w36 -j8 -N36 "$1")
+    (( header[8] == 4 && header[3] == 1584 && header[1] == 0 )) ||
+        die "expected Android boot v4 with empty ramdisk"
+    read -r original offset length < <(od -An -v --endian=big -tu8 -w24 -j"$((size - 52))" -N24 "$1")
+    signature=$(od -An --endian=little -tu4 -j1580 -N4 "$1")
+    end=$((4096 + ((header[0] + 4095) / 4096 + (signature + 4095) / 4096) * 4096))
+    (( end <= original && original <= offset && offset % 4096 == 0 &&
+       length >= 256 && length <= size - 4096 - offset )) ||
+        die "overlapping boot sections"
+    check_avb "$1" "$offset" "$length"
+    grep -Eq '^Footer version: +1[.]0$' "$work/avb-info" || die "expected AVB footer 1.0"
+    unpack_bootimg --boot_img "$1" --out "$work/unpacked" >/dev/null
+    check_kernel "$work/unpacked/kernel"
 }
 
 read_partition() {
     [[ $(blockdev --getsize64 "$1") == "$size" ]] || die "invalid boot partition size"
     dd if="$1" of="$2" bs=1M status=none
-    validate boot "$2"
+    check_boot "$2"
 }
 
 prepare_vbmeta() {
@@ -55,10 +87,10 @@ prepare_vbmeta() {
     elif [[ -f $src ]]; then
         if [[ $(head -c 4 "$src") == AVB0 ]]; then
             cp -- "$src" "$work/vbmeta"
-            validate vbmeta "$work/vbmeta" >/dev/null
+            check_avb "$work/vbmeta" 0 "$(stat -c %s "$work/vbmeta")"
             return
         fi
-        validate boot "$src" >/dev/null
+        check_boot "$src" >/dev/null
     else
         die "missing boot image or VBMeta: $src"
     fi
@@ -66,14 +98,13 @@ prepare_vbmeta() {
 }
 
 build_image() {
-    validate kernel "$kernel"
+    check_kernel "$kernel"
     prepare_vbmeta
     mkbootimg --header_version 4 --kernel "$kernel" --cmdline '' --output "$candidate"
     avbtool append_vbmeta_image --image "$candidate" --partition_size "$size" \
         --vbmeta_image "$work/vbmeta"
     expected=$(sha256sum < "$candidate")
-    validate boot "$candidate"
-    unpack_bootimg --boot_img "$candidate" --out "$work/unpacked" >/dev/null
+    check_boot "$candidate"
     cmp "$kernel" "$work/unpacked/kernel"
     avbtool extract_vbmeta_image --image "$candidate" --output "$work/repacked"
     cmp "$work/vbmeta" "$work/repacked"
@@ -93,15 +124,25 @@ save_backup() (
     echo "Backup verified: $backup"
 )
 
+write_marker() {
+    local digest
+    digest=$(<"$work/digest")
+    printf 'device=%s\nsha256=%s\n' "$target" "${digest%% *}" > "$work/marker"
+}
+
 flash() {
     local expected candidate=$work/boot.img
     local pending=$state/pending
     [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
     if [[ -e $pending ]]; then
+        grep -Fxq "device=$target" "$pending" ||
+            die "pending target mismatch or legacy marker; check device before retrying"
         # Never derive recovery metadata from a partially written partition.
         echo "Unfinished flash. Keeping $backup and using it as the template." >&2
         cp -- "$backup" "$work/current"
-        sha256sum < "$work/current" | cmp - "$pending" || die "recovery backup checksum mismatch"
+        sha256sum < "$work/current" > "$work/digest"
+        write_marker
+        cmp -s "$work/marker" "$pending" || die "recovery backup checksum mismatch"
         template=$work/current
     else
         read_partition "$device" "$work/current"
@@ -116,7 +157,8 @@ flash() {
             [[ $? == 1 ]] || die "cannot compare boot images"
         fi
         save_backup
-        mv -T "$work/digest" "$pending"
+        write_marker
+        mv -T "$work/marker" "$pending"
         sync -f "$state"
     fi
     [[ $(sha256sum < "$candidate") == "$expected" ]] || die "image changed before write"
@@ -143,7 +185,7 @@ cleanup() {
 
 main() {
     [[ $# == 1 && ( $1 == flash || $1 == backup ) ]] || die "usage: y900-bootimg flash | backup"
-    local base=$state marker
+    local target
     source "$config"
     [[ ${device:-} == /* && $backup == /* ]] || die "configure absolute device and backup paths"
     [[ ! -L $backup && ( ! -e $backup || -f $backup ) ]] || die "invalid backup path"
@@ -151,12 +193,21 @@ main() {
        ! $backup -ef ${kernel:-} && ! $backup -ef ${template:-} ]] || die "backup aliases an input"
     check_board
     install -dm700 "$state"
-    exec 9>"$base/lock"
+    exec 9>"$state/lock"
     flock -n 9 || die "another operation is active"
+    # Never overwrite a protected backup left by a pre-upgrade installation.
+    if compgen -G "$state/*/pending" >/dev/null; then
+        die "legacy pending marker found; finish recovery with the previous version"
+    fi
     work=$(mktemp -d "$state/work.XXXXXXXX")
     trap "cleanup $1" EXIT
-    for marker in "$base/pending" "$base/boot_a/pending"; do
-        [[ ! -e $marker || $marker == "$state/pending" ]] || die "unfinished flash on another slot"
+    local tool
+    local -a tools=(avbtool unpack_bootimg)
+    if [[ $1 == flash ]]; then
+        tools+=(mkbootimg)
+    fi
+    for tool in "${tools[@]}"; do
+        "$tool" --help >/dev/null || die "cannot start $tool; check android-tools and python"
     done
     if [[ $1 == backup ]]; then
         [[ ! -e $state/pending ]] || die "unfinished flash; refusing to replace backup"

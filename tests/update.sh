@@ -7,7 +7,6 @@ trap 'rm -rf -- "$tmp"' EXIT
 state=$tmp/state
 config=$tmp/config
 backup=$tmp/boot.img.bak
-validator=$root/validate.py
 stock=$tmp/stock
 kernel=$tmp/Image
 device=$tmp/device
@@ -16,7 +15,11 @@ fault=none
 : > "$config"
 
 # Exercise main with isolated files, including the real lock and EXIT traps.
-check_board() { [[ $device == "$tmp/device" && -f $device ]]; }
+label=boot_b
+check_board() {
+    [[ $device == "$tmp/device" && -f $device ]]
+    target=$label
+}
 run() (
     set -e
     main "$@"
@@ -89,7 +92,16 @@ mkbootimg --header_version 4 --kernel "$kernel" --cmdline old_cmdline --output "
 avbtool add_hash_footer --image "$stock" --partition_size "$size" --partition_name boot
 cp "$stock" "$device"
 avbtool extract_vbmeta_image --image "$stock" --output "$tmp/raw"
-python3 "$root/tests/images.py" "$validator" "$stock"
+python3 "$root/tests/images.py" "$root/validate.py" "$stock"
+template=$tmp/wrong.vbmeta
+reject 'boot hash descriptor' flash
+template=$tmp/invalid.img
+cp "$stock" "$template"
+printf '\0\0\0\0\0\0\1\0' | command dd of="$template" bs=1 seek=$((size - 36)) conv=notrunc status=none
+reject 'invalid VBMeta extent' flash
+printf '\0\0\0\6' | command dd of="$template" bs=1 seek=8 conv=notrunc status=none
+reject 'overlapping boot sections' flash
+template=$device
 run backup
 cmp "$stock" "$backup"
 cmp "$stock" "$device"
@@ -99,6 +111,7 @@ make_kernel B
 template=$stock
 run flash
 cmp "$stock" "$backup"
+python3 "$root/validate.py" boot "$device"
 cp "$device" "$tmp/reference"
 cmp -n 1536 -i 44:0 "$device" /dev/zero
 template=$tmp/raw
@@ -110,7 +123,7 @@ cmp "$stock" "$backup"
 
 printf AVB0 > "$tmp/broken"
 template=$tmp/broken
-reject 'short VBMeta' flash
+reject 'invalid VBMeta length' flash
 template=$device
 make_kernel C
 fault=compare
@@ -131,7 +144,12 @@ for fault in write flush readback; do
     grep -q 'DO NOT REBOOT' "$tmp/log"
     [[ $(wc -l < "$tmp/writes") == 1 && -s $state/pending ]]
     cmp "$tmp/reference" "$backup"
-    sha256sum < "$backup" | cmp - "$state/pending"
+    digest=$(sha256sum < "$backup")
+    printf 'device=%s\nsha256=%s\n' "$label" "${digest%% *}" | cmp - "$state/pending"
+    label=boot_a
+    reject 'pending target mismatch' flash
+    reject 'refusing to replace' backup
+    label=boot_b
     reject 'refusing to replace' backup
     printf X > "$backup"
     reject 'recovery backup checksum mismatch' flash
@@ -153,3 +171,21 @@ cp "$device" "$tmp/third"
 make_kernel A
 run flash
 cmp "$tmp/third" "$backup"
+
+
+label=boot_a
+fault=write
+make_kernel B
+reject 'Downgrade linux-y900' flash
+grep -Fxq 'device=boot_a' "$state/pending"
+[[ ! -e $state/boot_a ]]
+label=boot_b
+reject 'pending target mismatch' flash
+label=boot_a
+fault=none
+run flash
+[[ ! -e $state/pending ]]
+mkdir "$state/legacy"
+touch "$state/legacy/pending"
+reject 'legacy pending marker' backup
+reject 'legacy pending marker' flash
