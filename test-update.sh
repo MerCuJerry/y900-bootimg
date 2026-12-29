@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")" && pwd)
 source "$root/y900-bootimg"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -113,7 +113,7 @@ mkbootimg --header_version 4 --kernel "$kernel" --cmdline old_cmdline --output "
 avbtool add_hash_footer --image "$stock" --partition_size "$size" --partition_name boot
 cp "$stock" "$device"
 avbtool extract_vbmeta_image --image "$stock" --output "$tmp/raw"
-python3 "$root/tests/images.py" "$root/validate.py" "$stock"
+python3 "$root/test-images.py" "$root/validate.py" "$stock"
 run backup
 cmp "$stock" "$backup"
 printf 'kernel=%q\ntemplate=$fixture_template\n' "$kernel" >> "$config"

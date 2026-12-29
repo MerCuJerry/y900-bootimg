@@ -4,7 +4,7 @@
 
 ## 使用
 
-在本目录用 `makepkg -si` 安装。`android-tools` 将 Python 列为可选依赖，但组装和校验需要的三个工具均由 Python 3 运行，因此本包显式依赖 `python`。
+在本目录用 `makepkg -si` 安装。打包直接使用本地源码。修改 `source` 中的文件后，用 `updpkgsums` 更新校验和。`android-tools` 将 Python 列为可选依赖，但组装和校验需要的三个工具均由 Python 3 运行，因此本包显式依赖 `python`。
 
 **首次使用前编辑 `/etc/y900-bootimg.conf`。** 默认留空 `device` 和 `template`。备份必须指定 `device`，刷写还需指定 `template`。未配置时命令和钩子会在访问分区前报错退出。
 
@@ -39,4 +39,4 @@ backup=/boot/boot.img.bak
 
 ## 验证
 
-`validate.py` 仅用于仓库测试，不随包安装。ARM64 PE 节布局等深度检查只在测试时执行。安装 android-tools 和 Python 3 后用 `bash tests/update.sh` 检查三种模板、镜像结构、单份备份覆盖、写入失败和降级重刷。测试只使用临时文件。
+`validate.py` 仅用于仓库测试，不随包安装。ARM64 PE 节布局等深度检查只在测试时执行。安装 android-tools 和 Python 3 后用 `bash test-update.sh` 检查三种模板、镜像结构、单份备份覆盖、写入失败和降级重刷。测试只使用临时文件。
