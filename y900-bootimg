@@ -2,9 +2,12 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/bin
+config=/etc/y900-bootimg.conf
 state=/var/lib/y900-bootimg
 size=100663296
 output=/boot/boot.img
+validator=/usr/lib/y900-bootimg/validate.py
+modules=/usr/lib/modules
 
 die() {
     echo "y900-bootimg: $*" >&2
@@ -32,20 +35,15 @@ check_board() {
     [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
 }
 
-check_template() {
-    local args
-    [[ -f $1 && $(stat -Lc %s "$1") == "$size" ]] || die "unexpected image size"
-    args=$(unpack_bootimg --boot_img "$1" --out "$work/unpacked" --format mkbootimg)
-    [[ " $args " == *" --header_version 4 "* ]] || die "expected Android boot v4"
-    [[ -s $work/unpacked/kernel && ! -s $work/unpacked/ramdisk ]] || die "invalid kernel or non-empty ramdisk"
-    avbtool info_image --image "$1" > "$work/info"
-    grep -Eq '^Footer version:[[:space:]]+1[.]0$' "$work/info" || die "expected AVB footer v1.0"
+validate() {
+    [[ -f $2 ]] || die "missing $1 file: $2"
+    python3 "$validator" "$1" "$2"
 }
 
 read_partition() {
     [[ $(blockdev --getsize64 "$1") == "$size" ]] || die "invalid boot partition size"
     dd if="$1" of="$2" bs=1M status=none
-    check_template "$2"
+    validate boot "$2" > "$2.release"
 }
 
 prepare_vbmeta() {
@@ -58,50 +56,19 @@ prepare_vbmeta() {
     elif [[ -f $src ]]; then
         if [[ $(head -c 4 "$src") == AVB0 ]]; then
             cp -- "$src" "$work/vbmeta"
-            avbtool info_image --image "$work/vbmeta" >/dev/null
+            validate vbmeta "$work/vbmeta" >/dev/null
             return
         fi
-        check_template "$src"
+        validate boot "$src" >/dev/null
     else
         die "missing boot image or VBMeta: $src"
     fi
     avbtool extract_vbmeta_image --image "$src" --output "$work/vbmeta"
 }
 
-save_previous() {
-    cmp "$device" "$work/current"
-    sha256sum < "$work/current" > "$work/hash"
-    mv -T "$work/hash" "$previous.sha256"
-    mv -T "$work/current" "$previous"
-    sync -f "$state"
-}
-
-check_snapshot() {
-    sha256sum < "$1" | cmp - "$1.sha256" || die "snapshot checksum mismatch"
-    check_template "$1"
-}
-
-flash() {
-    # Bash disables errexit inside functions used as conditional tests.
-    dd if="$1" of="$device" bs=1M conv=notrunc,fsync status=none || return 1
-    blockdev --flushbufs "$device" || return 1
-    cmp "$1" "$device"
-}
-
-restore_previous() (
-    trap 'echo "CRITICAL: rollback incomplete on $device. Do not reboot." >&2' EXIT
-    check_snapshot "$previous"
-    flash "$previous"
-    rm -f "$state/pending"
-    trap - EXIT
-    echo "Previous $device restored. Restore matching modules before reboot." >&2
-)
-
 build_image() (
     [[ ! $output -ef $kernel && ! $output -ef $template ]] || die "output aliases an input"
-    [[ -f $kernel && $(stat -Lc %s "$kernel") -ge 64 &&
-       $(dd if="$kernel" bs=1 skip=56 count=4 status=none) == ARMd ]] ||
-        die "expected uncompressed arm64 Image"
+    validate kernel "$kernel" > "$work/new.release"
     local candidate
     candidate=$(mktemp "$output.XXXXXXXX")
     trap 'rm -f -- "$candidate"' EXIT
@@ -109,31 +76,162 @@ build_image() (
     mkbootimg --header_version 4 --kernel "$kernel" --cmdline '' --output "$candidate"
     avbtool append_vbmeta_image --image "$candidate" --partition_size "$size" \
         --vbmeta_image "$work/vbmeta"
-    check_template "$candidate"
+    sha256sum < "$candidate" > "$work/new.sha256"
+    validate boot "$candidate" > "$work/release"
+    cmp "$work/new.release" "$work/release"
+    unpack_bootimg --boot_img "$candidate" --out "$work/unpacked" >/dev/null
     cmp "$kernel" "$work/unpacked/kernel"
     avbtool extract_vbmeta_image --image "$candidate" --output "$work/repacked"
     cmp "$work/vbmeta" "$work/repacked"
     sync "$candidate"
+    sha256sum < "$candidate" | cmp - "$work/new.sha256" || die "candidate checksum mismatch"
     mv -T "$candidate" "$output"
+    sync -f "$output"
+)
+
+check_snapshot() {
+    sha256sum < "$1" | cmp - "$1.sha256" || die "snapshot checksum mismatch"
+    validate boot "$1" > "$work/checked.release"
+}
+
+# The saved directory belongs to the Image on disk, even before the next reboot.
+stage_snapshot() {
+    local release dir=$work/snapshot
+    release=$(<"$work/current.release")
+    mkdir "$dir"
+    sha256sum < "$work/current" > "$dir/boot.img.sha256"
+    cmp "$device" "$work/current"
+    mv -T "$work/current" "$dir/boot.img"
+    if [[ -s $modules/$release/modules.order ]]; then
+        mkdir "$dir/modules"
+        cp -a "$modules/$release" "$dir/modules/$release"
+    elif [[ $release != *-android* ]]; then
+        die "missing modules for current boot partition: $release"
+    fi
+    sync -f "$state"
+    check_snapshot "$dir/boot.img"
+    cmp "$work/current.release" "$work/checked.release"
+    if [[ -d $dir/modules ]]; then
+        diff -qr --no-dereference "$modules/$release" "$dir/modules/$release"
+    fi
+}
+
+preflight() {
+    read_partition "$device" "$work/current"
+    prepare_vbmeta
+    [[ $(df -B1 --output=avail "$(dirname "$output")" | tail -1) -ge $size ]] || die "insufficient /boot space"
+    stage_snapshot
+    [[ $(df -B1 --output=avail "$state" | tail -1) -ge $((3*size)) ]] || die "insufficient backup space"
+    if [[ -d $state/staged ]]; then
+        mv -T "$state/staged" "$work/expired"
+    fi
+    mv -T "$work/snapshot" "$state/staged"
+    sync -f "$state"
+}
+
+publish_snapshot() {
+    local dir=$1 slot=backups/A release
+    mkdir -p "$state/backups"
+    if [[ -L $state/previous ]]; then
+        case $(readlink "$state/previous") in
+            backups/A) slot=backups/B ;;
+            backups/B) slot=backups/A ;;
+            *) die "invalid backup link" ;;
+        esac
+    fi
+    if [[ -d $state/$slot ]]; then
+        mv -T "$state/$slot" "$work/retired"
+    fi
+    mv -T "$dir" "$state/$slot"
+    ln -s "$slot" "$work/link"
+    sync -f "$state"
+    check_snapshot "$state/$slot/boot.img"
+    release=$(<"$work/checked.release")
+    [[ -s $state/$slot/modules/$release/modules.order || $release == *-android* ]] ||
+        die "missing backup modules for $release"
+    cmp "$device" "$state/$slot/boot.img"
+    mv -T "$work/link" "$state/previous"
+    sync -f "$state"
+}
+
+start_write() {
+    local actual
+    actual=$(sha256sum < "$1")
+    [[ $actual == "$2" ]] || die "image changed before write"
+    touch "$state/pending"
+    sync -f "$state"
+}
+
+finish_write() {
+    rm "$state/pending"
+    sync -f "$state"
+}
+
+# Bash disables errexit inside conditional functions. Propagate every I/O error.
+flash() {
+    local image=$1 expected=$2 actual
+    dd if="$image" of="$device" bs=1M conv=notrunc,fsync status=none || return 1
+    blockdev --flushbufs "$device" || return 1
+    actual=$(sha256sum < "$device") || return 1
+    if [[ $actual != "$expected" ]]; then
+        echo "Readback checksum mismatch on $device" >&2
+        return 1
+    fi
+}
+
+restore_previous() (
+    local image=$state/previous/boot.img expected release
+    # Existing 0.3 installations may need recovery before their first new backup.
+    if [[ ! -L $state/previous && ! -e $state/previous ]]; then
+        image=$state/previous.img
+    fi
+    trap 'echo "CRITICAL: rollback incomplete on $device. Do not reboot." >&2' EXIT
+    check_snapshot "$image"
+    expected=$(<"$image.sha256")
+    release=$(<"$work/checked.release")
+    start_write "$image" "$expected"
+    flash "$image" "$expected" || exit 1
+    finish_write
+    trap - EXIT
+    echo "Restored $device ($release). Check matching modules before reboot." >&2
+    if [[ -d $state/previous/modules/$release ]]; then
+        echo "Module backup: $state/previous/modules/$release" >&2
+    fi
 )
 
 update() {
+    local mode=$1 expected release current_release snapshot
     read_partition "$device" "$work/current"
     build_image
+    expected=$(<"$work/new.sha256")
+    if [[ $mode == hook-post ]]; then
+        release=$(<"$work/new.release")
+        [[ -s $modules/$release/modules.order ]] || die "missing installed modules for $release"
+    fi
     if cmp -s "$output" "$work/current"; then
         echo "$device already current"
         return
+    else
+        [[ $? == 1 ]] || die "cannot compare boot images"
     fi
-    check_template "$output"
-    save_previous
-    touch "$state/pending"
-    sync -f "$state"
-    if ! flash "$output"; then
+    current_release=$(<"$work/current.release")
+    # A failed post hook can leave the old modules only in the preflight snapshot.
+    if [[ $mode == hook-post || ( -d $state/staged && ! -d $modules/$current_release ) ]]; then
+        snapshot=$state/staged
+        cmp "$work/current" "$snapshot/boot.img" || die "missing or stale preflight snapshot"
+        check_snapshot "$snapshot/boot.img"
+    else
+        stage_snapshot
+        snapshot=$work/snapshot
+    fi
+    publish_snapshot "$snapshot"
+    start_write "$output" "$expected"
+    if ! flash "$output" "$expected"; then
         echo "Update failed on $device. Attempting rollback." >&2
         restore_previous
         return 1
     fi
-    rm "$state/pending"
+    finish_write
     echo "$device verified"
 }
 
@@ -144,7 +242,7 @@ main() {
     esac
     [[ $# == 1 ]] || die "unexpected arguments"
     local lock=$state/lock
-    source /etc/y900-bootimg.conf
+    source "$config"
     [[ ${device:-} == /* ]] || die "configure device in /etc/y900-bootimg.conf (check .pacnew)"
     if [[ $1 != rollback ]]; then
         [[ ${kernel:-} == /* && ${template:-} == /* ]] ||
@@ -153,7 +251,6 @@ main() {
     if [[ $1 != build ]]; then
         check_board
     fi
-    previous=$state/previous.img
     install -dm700 "$state"
     exec 9>"$lock"
     flock -n 9 || die "another operation is active"
@@ -169,22 +266,10 @@ main() {
         return
     fi
     [[ ! -e $state/pending ]] || die "unfinished flash; inspect backup and run rollback"
-    if [[ $1 == hook-pre ]]; then
-        prepare_vbmeta
-        local release modules
-        release=$(uname -r)
-        modules=/usr/lib/modules/$release
-        [[ $(df -B1 --output=avail /boot | tail -1) -ge $size ]] || die "insufficient /boot space"
-        if [[ -d $modules && ! -e $state/modules/$release ]]; then
-            mkdir -p "$state/modules"
-            cp -a "$modules" "$work/$release"
-            mv -T "$work/$release" "$state/modules/$release"
-        fi
-        [[ $(df -B1 --output=avail "$state" | tail -1) -ge $((3*size)) ]] || die "insufficient backup space"
-        sync -f "$state"
-        return
-    fi
-    update
+    case $1 in
+        hook-pre) preflight ;;
+        hook-post|update) update "$1" ;;
+    esac
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

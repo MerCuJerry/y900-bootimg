@@ -1,5 +1,5 @@
 pkgname=y900-bootimg
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Automatic boot partition updates for Lenovo Y900 Linux'
 arch=(aarch64)
@@ -11,6 +11,7 @@ check() {
 }
 
 package() {
+    install -Dm644 "$startdir/validate.py" "$pkgdir/usr/lib/y900-bootimg/validate.py"
     install -Dm755 "$startdir/y900-bootimg" "$pkgdir/usr/bin/y900-bootimg"
     install -Dm644 "$startdir/y900-bootimg.conf" "$pkgdir/etc/y900-bootimg.conf"
     install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" "$startdir"/hooks/*.hook
