@@ -10,9 +10,9 @@ backup=$tmp/boot.img.bak
 stock=$tmp/stock
 kernel=$tmp/Image
 device=$tmp/device
-template=$device
+fixture_template=$device
 fault=none
-: > "$config"
+cp "$root/y900-bootimg.conf" "$config"
 
 # Exercise main with isolated files, including the real lock and EXIT traps.
 label=boot_b
@@ -87,44 +87,56 @@ sync() {
     fi
 }
 
+# The shipped configuration must fail before board access, even with environment defaults.
+reject 'set device' flash
+reject 'set device' backup
+: > "$config"
+reject 'set device' flash
+printf 'device=%q\nbackup=%q\n' "$device" "$backup" > "$config"
+reject 'set template' flash
+[[ ! -e $state && ! -e $backup && ! -e $tmp/writes ]]
+
 make_kernel A
 mkbootimg --header_version 4 --kernel "$kernel" --cmdline old_cmdline --output "$stock"
 avbtool add_hash_footer --image "$stock" --partition_size "$size" --partition_name boot
 cp "$stock" "$device"
 avbtool extract_vbmeta_image --image "$stock" --output "$tmp/raw"
 python3 "$root/tests/images.py" "$root/validate.py" "$stock"
-template=$tmp/wrong.vbmeta
+run backup
+cmp "$stock" "$backup"
+printf 'kernel=%q\ntemplate=$fixture_template\n' "$kernel" >> "$config"
+fixture_template=$tmp/wrong.vbmeta
 reject 'boot hash descriptor' flash
-template=$tmp/invalid.img
-cp "$stock" "$template"
-printf '\0\0\0\0\0\0\1\0' | command dd of="$template" bs=1 seek=$((size - 36)) conv=notrunc status=none
+fixture_template=$tmp/invalid.img
+cp "$stock" "$fixture_template"
+printf '\0\0\0\0\0\0\1\0' | command dd of="$fixture_template" bs=1 seek=$((size - 36)) conv=notrunc status=none
 reject 'invalid VBMeta extent' flash
-printf '\0\0\0\6' | command dd of="$template" bs=1 seek=8 conv=notrunc status=none
+printf '\0\0\0\6' | command dd of="$fixture_template" bs=1 seek=8 conv=notrunc status=none
 reject 'overlapping boot sections' flash
-template=$device
+fixture_template=$device
 run backup
 cmp "$stock" "$backup"
 cmp "$stock" "$device"
 [[ ! -e $tmp/writes ]]
 
 make_kernel B
-template=$stock
+fixture_template=$stock
 run flash
 cmp "$stock" "$backup"
 python3 "$root/validate.py" boot "$device"
 cp "$device" "$tmp/reference"
 cmp -n 1536 -i 44:0 "$device" /dev/zero
-template=$tmp/raw
+fixture_template=$tmp/raw
 run flash
-template=$device
+fixture_template=$device
 run flash
 cmp "$stock" "$backup"
 [[ $(wc -l < "$tmp/writes") == 1 ]]
 
 printf AVB0 > "$tmp/broken"
-template=$tmp/broken
+fixture_template=$tmp/broken
 reject 'invalid VBMeta length' flash
-template=$device
+fixture_template=$device
 make_kernel C
 fault=compare
 reject 'cannot compare' flash

@@ -5,7 +5,6 @@ export PATH=/usr/bin
 config=/etc/y900-bootimg.conf
 state=/var/lib/y900-bootimg
 size=100663296
-backup=/boot/boot.img.bak
 
 die() {
     echo "y900-bootimg: $*" >&2
@@ -185,9 +184,17 @@ cleanup() {
 
 main() {
     [[ $# == 1 && ( $1 == flash || $1 == backup ) ]] || die "usage: y900-bootimg flash | backup"
-    local target
+    # Do not inherit a flash target from the calling environment.
+    local target device= template= kernel=
+    backup=/boot/boot.img.bak
+    [[ -f $config && -r $config ]] || die "missing or unreadable configuration: $config"
     source "$config"
-    [[ ${device:-} == /* && $backup == /* ]] || die "configure absolute device and backup paths"
+    [[ $device == /* ]] || die "set device to an absolute path in $config"
+    [[ $backup == /* ]] || die "set backup to an absolute path in $config"
+    if [[ $1 == flash ]]; then
+        [[ $template == /* ]] || die "set template to an absolute path in $config"
+        [[ $kernel == /* ]] || die "set kernel to an absolute path in $config"
+    fi
     [[ ! -L $backup && ( ! -e $backup || -f $backup ) ]] || die "invalid backup path"
     [[ ! $backup -ef $config && $backup != "${kernel:-}" && $backup != "${template:-}" &&
        ! $backup -ef ${kernel:-} && ! $backup -ef ${template:-} ]] || die "backup aliases an input"
@@ -215,7 +222,6 @@ main() {
         save_backup
         return
     fi
-    [[ ${kernel:-} == /* && ${template:-} == /* ]] || die "configure absolute kernel and template paths"
     flash
 }
 

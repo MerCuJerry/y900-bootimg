@@ -6,12 +6,14 @@
 
 在本目录用 `makepkg -si` 安装。`android-tools` 将 Python 列为可选依赖，但组装和校验需要的三个工具均由 Python 3 运行，因此本包显式依赖 `python`。
 
-pacman 安装、升级或降级包含 `boot/Image` 的包后，PostTransaction 钩子调用 `flash`。内核与模块由 linux-y900 和 pacman 管理。
+**首次使用前编辑 `/etc/y900-bootimg.conf`。** 默认留空 `device` 和 `template`。备份必须指定 `device`，刷写还需指定 `template`。未配置时命令和钩子会在访问分区前报错退出。
+
+pacman 安装、升级或降级包含 `boot/Image` 的包后，PostTransaction 钩子调用 `flash`。内核与模块由 linux-y900 和 pacman 管理。钩子失败不会撤销已完成的包事务。若因未配置而失败，请先补齐配置，再执行 `sudo y900-bootimg flash`，确认成功后再重启。
 
 - `sudo y900-bootimg backup` 校验并备份当前启动分区。临时文件同步、SHA-256 校验和分区比对成功后，原子替换唯一备份。
 - `sudo y900-bootimg flash` 组装临时镜像并校验。内容相同则跳过。内容变化时先备份，再写入、刷新缓存、回读整分区，与组装时固定的 SHA-256 比对。
 
-配置文件 `/etc/y900-bootimg.conf` 由 root 加载。升级时合并可能生成的 `.pacnew`。
+配置文件 `/etc/y900-bootimg.conf` 由 root 加载。升级时合并可能生成的 `.pacnew`。以下示例适用于从 boot_b 启动 Linux 的设备。
 
 ```bash
 kernel=/boot/Image
