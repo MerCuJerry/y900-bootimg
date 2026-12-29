@@ -9,7 +9,6 @@ import sys
 
 PAGE = 4096
 PARTITION = 96 * 1024 * 1024
-BANNER = re.compile(rb"Linux version ([0-9][A-Za-z0-9._+-]{0,63}) \(")
 
 
 def require(condition, message):
@@ -32,7 +31,7 @@ def check_pe(data, start, size, pe):
         require(offset + length <= size, "truncated kernel section")
 
 
-def kernel_release(data, start, size):
+def check_kernel(data, start, size):
     require(PAGE <= size <= PARTITION - 3 * PAGE, "invalid kernel length")
     code, offset, memory, flags, reserved, magic, pe = struct.unpack_from(
         "<8sQQQ24s4sI", data, start
@@ -44,9 +43,6 @@ def kernel_release(data, start, size):
     require(reserved == bytes(24), "invalid ARM64 reserved fields")
     if pe or code.startswith(b"MZ"):
         check_pe(data, start, size, pe)
-    releases = set(BANNER.findall(data, start, start + size))
-    require(len(releases) == 1, "missing or ambiguous Linux release")
-    return releases.pop().decode("ascii")
 
 
 def check_vbmeta(data, offset, size):
@@ -71,7 +67,7 @@ def check_boot(data):
     require(end <= original <= offset and offset % PAGE == 0 and
             offset + aligned(size) <= PARTITION - PAGE, "overlapping boot sections")
     check_vbmeta(data, offset, size)
-    return kernel_release(data, PAGE, kernel)
+    check_kernel(data, PAGE, kernel)
 
 
 def validate(kind, path):
@@ -79,12 +75,11 @@ def validate(kind, path):
         require(0 < os.fstat(file.fileno()).st_size <= PARTITION, "invalid input size")
         with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if kind == "kernel":
-                return kernel_release(data, 0, len(data))
+                return check_kernel(data, 0, len(data))
             if kind == "boot":
-                release = check_boot(data)
+                check_boot(data)
             elif kind == "vbmeta":
                 check_vbmeta(data, 0, len(data))
-                release = ""
             else:
                 raise SystemExit("unknown image type")
 
@@ -95,11 +90,10 @@ def validate(kind, path):
         info, re.MULTILINE,
     )
     require(names == [b"boot"], "expected a single boot hash descriptor")
-    return release
 
 
 if __name__ == "__main__":
     try:
-        print(validate(*sys.argv[1:]))
+        validate(*sys.argv[1:])
     except (OSError, subprocess.CalledProcessError, struct.error) as error:
         sys.exit(f"y900-bootimg: {error}")

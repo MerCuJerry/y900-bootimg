@@ -5,9 +5,8 @@ export PATH=/usr/bin
 config=/etc/y900-bootimg.conf
 state=/var/lib/y900-bootimg
 size=100663296
-output=/boot/boot.img
+backup=/boot/boot.img.bak
 validator=/usr/lib/y900-bootimg/validate.py
-modules=/usr/lib/modules
 
 die() {
     echo "y900-bootimg: $*" >&2
@@ -24,6 +23,7 @@ check_board() {
         fi
     done
     grep -Fxzq 'lenovo,y900' /proc/device-tree/compatible || die "unexpected board"
+    device=$(realpath -e "$device")
     [[ -b $device && $(blockdev --getsize64 "$device") == "$size" ]] || die "invalid target"
     local label
     label=$(lsblk -dnro PARTLABEL "$device")
@@ -32,7 +32,6 @@ check_board() {
         boot_a) state=$state/boot_a ;;
         *) die "expected boot_a or boot_b" ;;
     esac
-    [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
 }
 
 validate() {
@@ -43,12 +42,12 @@ validate() {
 read_partition() {
     [[ $(blockdev --getsize64 "$1") == "$size" ]] || die "invalid boot partition size"
     dd if="$1" of="$2" bs=1M status=none
-    validate boot "$2" > "$2.release"
+    validate boot "$2"
 }
 
 prepare_vbmeta() {
     local src=$template
-    if [[ -f $work/current && $template -ef $device ]]; then
+    if [[ $template -ef $device ]]; then
         src=$work/current
     elif [[ -b $src ]]; then
         read_partition "$src" "$work/source"
@@ -66,210 +65,107 @@ prepare_vbmeta() {
     avbtool extract_vbmeta_image --image "$src" --output "$work/vbmeta"
 }
 
-build_image() (
-    [[ ! $output -ef $kernel && ! $output -ef $template ]] || die "output aliases an input"
-    validate kernel "$kernel" > "$work/new.release"
-    local candidate
-    candidate=$(mktemp "$output.XXXXXXXX")
-    trap 'rm -f -- "$candidate"' EXIT
+build_image() {
+    validate kernel "$kernel"
     prepare_vbmeta
     mkbootimg --header_version 4 --kernel "$kernel" --cmdline '' --output "$candidate"
     avbtool append_vbmeta_image --image "$candidate" --partition_size "$size" \
         --vbmeta_image "$work/vbmeta"
-    sha256sum < "$candidate" > "$work/new.sha256"
-    validate boot "$candidate" > "$work/release"
-    cmp "$work/new.release" "$work/release"
+    expected=$(sha256sum < "$candidate")
+    validate boot "$candidate"
     unpack_bootimg --boot_img "$candidate" --out "$work/unpacked" >/dev/null
     cmp "$kernel" "$work/unpacked/kernel"
     avbtool extract_vbmeta_image --image "$candidate" --output "$work/repacked"
     cmp "$work/vbmeta" "$work/repacked"
-    sync "$candidate"
-    sha256sum < "$candidate" | cmp - "$work/new.sha256" || die "candidate checksum mismatch"
-    mv -T "$candidate" "$output"
-    sync -f "$output"
+}
+
+save_backup() (
+    local temp
+    sha256sum < "$work/current" > "$work/digest"
+    temp=$(mktemp "$backup.XXXXXXXX")
+    trap 'rm -f -- "$temp"' EXIT
+    cp -- "$work/current" "$temp"
+    sync "$temp"
+    sha256sum < "$temp" | cmp - "$work/digest" || die "backup checksum mismatch"
+    cmp "$device" "$temp"
+    mv -T "$temp" "$backup"
+    sync -f "$backup"
+    echo "Backup verified: $backup"
 )
 
-check_snapshot() {
-    sha256sum < "$1" | cmp - "$1.sha256" || die "snapshot checksum mismatch"
-    validate boot "$1" > "$work/checked.release"
-}
-
-# The saved directory belongs to the Image on disk, even before the next reboot.
-stage_snapshot() {
-    local release dir=$work/snapshot
-    release=$(<"$work/current.release")
-    mkdir "$dir"
-    sha256sum < "$work/current" > "$dir/boot.img.sha256"
-    cmp "$device" "$work/current"
-    mv -T "$work/current" "$dir/boot.img"
-    if [[ -s $modules/$release/modules.order ]]; then
-        mkdir "$dir/modules"
-        cp -a "$modules/$release" "$dir/modules/$release"
-    elif [[ $release != *-android* ]]; then
-        die "missing modules for current boot partition: $release"
-    fi
-    sync -f "$state"
-    check_snapshot "$dir/boot.img"
-    cmp "$work/current.release" "$work/checked.release"
-    if [[ -d $dir/modules ]]; then
-        diff -qr --no-dereference "$modules/$release" "$dir/modules/$release"
-    fi
-}
-
-preflight() {
-    read_partition "$device" "$work/current"
-    prepare_vbmeta
-    [[ $(df -B1 --output=avail "$(dirname "$output")" | tail -1) -ge $size ]] || die "insufficient /boot space"
-    stage_snapshot
-    [[ $(df -B1 --output=avail "$state" | tail -1) -ge $((3*size)) ]] || die "insufficient backup space"
-    if [[ -d $state/staged ]]; then
-        mv -T "$state/staged" "$work/expired"
-    fi
-    mv -T "$work/snapshot" "$state/staged"
-    sync -f "$state"
-}
-
-publish_snapshot() {
-    local dir=$1 slot=backups/A release
-    mkdir -p "$state/backups"
-    if [[ -L $state/previous ]]; then
-        case $(readlink "$state/previous") in
-            backups/A) slot=backups/B ;;
-            backups/B) slot=backups/A ;;
-            *) die "invalid backup link" ;;
-        esac
-    fi
-    if [[ -d $state/$slot ]]; then
-        mv -T "$state/$slot" "$work/retired"
-    fi
-    mv -T "$dir" "$state/$slot"
-    ln -s "$slot" "$work/link"
-    sync -f "$state"
-    check_snapshot "$state/$slot/boot.img"
-    release=$(<"$work/checked.release")
-    [[ -s $state/$slot/modules/$release/modules.order || $release == *-android* ]] ||
-        die "missing backup modules for $release"
-    cmp "$device" "$state/$slot/boot.img"
-    mv -T "$work/link" "$state/previous"
-    sync -f "$state"
-}
-
-start_write() {
-    local actual
-    actual=$(sha256sum < "$1")
-    [[ $actual == "$2" ]] || die "image changed before write"
-    touch "$state/pending"
-    sync -f "$state"
-}
-
-finish_write() {
-    rm "$state/pending"
-    sync -f "$state"
-}
-
-# Bash disables errexit inside conditional functions. Propagate every I/O error.
 flash() {
-    local image=$1 expected=$2 actual
-    dd if="$image" of="$device" bs=1M conv=notrunc,fsync status=none || return 1
-    blockdev --flushbufs "$device" || return 1
-    actual=$(sha256sum < "$device") || return 1
-    if [[ $actual != "$expected" ]]; then
-        echo "Readback checksum mismatch on $device" >&2
-        return 1
+    local expected candidate=$work/boot.img
+    local pending=$state/pending
+    [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
+    if [[ -e $pending ]]; then
+        # Never derive recovery metadata from a partially written partition.
+        echo "Unfinished flash. Keeping $backup and using it as the template." >&2
+        cp -- "$backup" "$work/current"
+        sha256sum < "$work/current" | cmp - "$pending" || die "recovery backup checksum mismatch"
+        template=$work/current
+    else
+        read_partition "$device" "$work/current"
     fi
-}
-
-restore_previous() (
-    local image=$state/previous/boot.img expected release
-    # Existing 0.3 installations may need recovery before their first new backup.
-    if [[ ! -L $state/previous && ! -e $state/previous ]]; then
-        image=$state/previous.img
-    fi
-    trap 'echo "CRITICAL: rollback incomplete on $device. Do not reboot." >&2' EXIT
-    check_snapshot "$image"
-    expected=$(<"$image.sha256")
-    release=$(<"$work/checked.release")
-    start_write "$image" "$expected"
-    flash "$image" "$expected" || exit 1
-    finish_write
-    trap - EXIT
-    echo "Restored $device ($release). Check matching modules before reboot." >&2
-    if [[ -d $state/previous/modules/$release ]]; then
-        echo "Module backup: $state/previous/modules/$release" >&2
-    fi
-)
-
-update() {
-    local mode=$1 expected release current_release snapshot
-    read_partition "$device" "$work/current"
     build_image
-    expected=$(<"$work/new.sha256")
-    if [[ $mode == hook-post ]]; then
-        release=$(<"$work/new.release")
-        [[ -s $modules/$release/modules.order ]] || die "missing installed modules for $release"
+    [[ $(sha256sum < "$candidate") == "$expected" ]] || die "candidate checksum mismatch"
+    if [[ ! -e $pending ]]; then
+        if cmp -s "$candidate" "$work/current"; then
+            echo "$device already current"
+            return
+        else
+            [[ $? == 1 ]] || die "cannot compare boot images"
+        fi
+        save_backup
+        mv -T "$work/digest" "$pending"
+        sync -f "$state"
     fi
-    if cmp -s "$output" "$work/current"; then
-        echo "$device already current"
-        return
-    else
-        [[ $? == 1 ]] || die "cannot compare boot images"
-    fi
-    current_release=$(<"$work/current.release")
-    # A failed post hook can leave the old modules only in the preflight snapshot.
-    if [[ $mode == hook-post || ( -d $state/staged && ! -d $modules/$current_release ) ]]; then
-        snapshot=$state/staged
-        cmp "$work/current" "$snapshot/boot.img" || die "missing or stale preflight snapshot"
-        check_snapshot "$snapshot/boot.img"
-    else
-        stage_snapshot
-        snapshot=$work/snapshot
-    fi
-    publish_snapshot "$snapshot"
-    start_write "$output" "$expected"
-    if ! flash "$output" "$expected"; then
-        echo "Update failed on $device. Attempting rollback." >&2
-        restore_previous
-        return 1
-    fi
-    finish_write
+    [[ $(sha256sum < "$candidate") == "$expected" ]] || die "image changed before write"
+    dd if="$candidate" of="$device" bs=1M conv=nocreat,notrunc,fsync status=none || die "partition write failed"
+    blockdev --flushbufs "$device" || die "partition flush failed"
+    sha256sum < "$device" > "$work/readback" || die "partition read failed"
+    [[ $(<"$work/readback") == "$expected" ]] || die "readback checksum mismatch"
+    rm "$pending"
+    sync -f "$state"
     echo "$device verified"
 }
 
+cleanup() {
+    local status=$?
+    if (( status != 0 )) && [[ $1 == flash ]]; then
+        echo "ERROR: Boot update failed. DO NOT REBOOT." >&2
+        if [[ -e $state/pending ]]; then
+            echo "Protected backup: $backup" >&2
+        fi
+        echo "Downgrade linux-y900 with pacman and verify the flash before rebooting." >&2
+    fi
+    rm -rf -- "$work"
+}
+
 main() {
-    case ${1:-} in
-        build|update|rollback|hook-pre|hook-post) ;;
-        *) die "usage: y900-bootimg build | update | rollback" ;;
-    esac
-    [[ $# == 1 ]] || die "unexpected arguments"
-    local lock=$state/lock
+    [[ $# == 1 && ( $1 == flash || $1 == backup ) ]] || die "usage: y900-bootimg flash | backup"
+    local base=$state marker
     source "$config"
-    [[ ${device:-} == /* ]] || die "configure device in /etc/y900-bootimg.conf (check .pacnew)"
-    if [[ $1 != rollback ]]; then
-        [[ ${kernel:-} == /* && ${template:-} == /* ]] ||
-            die "configure kernel and template in /etc/y900-bootimg.conf (check .pacnew)"
-    fi
-    if [[ $1 != build ]]; then
-        check_board
-    fi
+    [[ ${device:-} == /* && $backup == /* ]] || die "configure absolute device and backup paths"
+    [[ ! -L $backup && ( ! -e $backup || -f $backup ) ]] || die "invalid backup path"
+    [[ ! $backup -ef $config && $backup != "${kernel:-}" && $backup != "${template:-}" &&
+       ! $backup -ef ${kernel:-} && ! $backup -ef ${template:-} ]] || die "backup aliases an input"
+    check_board
     install -dm700 "$state"
-    exec 9>"$lock"
+    exec 9>"$base/lock"
     flock -n 9 || die "another operation is active"
     work=$(mktemp -d "$state/work.XXXXXXXX")
-    trap 'rm -rf -- "$work"' EXIT
-    if [[ $1 == build ]]; then
-        build_image
-        echo "Created $output"
+    trap "cleanup $1" EXIT
+    for marker in "$base/pending" "$base/boot_a/pending"; do
+        [[ ! -e $marker || $marker == "$state/pending" ]] || die "unfinished flash on another slot"
+    done
+    if [[ $1 == backup ]]; then
+        [[ ! -e $state/pending ]] || die "unfinished flash; refusing to replace backup"
+        read_partition "$device" "$work/current"
+        save_backup
         return
     fi
-    if [[ $1 == rollback ]]; then
-        restore_previous
-        return
-    fi
-    [[ ! -e $state/pending ]] || die "unfinished flash; inspect backup and run rollback"
-    case $1 in
-        hook-pre) preflight ;;
-        hook-post|update) update "$1" ;;
-    esac
+    [[ ${kernel:-} == /* && ${template:-} == /* ]] || die "configure absolute kernel and template paths"
+    flash
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

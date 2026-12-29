@@ -7,4 +7,4 @@ Target = boot/Image
 [Action]
 Description = Y900 boot image (post-transaction)
 When = PostTransaction
-Exec = /usr/bin/y900-bootimg hook-post
+Exec = /usr/bin/y900-bootimg flash
