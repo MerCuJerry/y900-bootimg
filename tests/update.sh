@@ -88,13 +88,25 @@ sync() {
 }
 
 # The shipped configuration must fail before board access, even with environment defaults.
+reject 'set device' check
 reject 'set device' flash
 reject 'set device' backup
 : > "$config"
 reject 'set device' flash
 printf 'device=%q\nbackup=%q\n' "$device" "$backup" > "$config"
+reject 'set template' check
 reject 'set template' flash
 [[ ! -e $state && ! -e $backup && ! -e $tmp/writes ]]
+
+cp "$config" "$tmp/backup-only"
+printf 'kernel=%q\ntemplate=$fixture_template\n' "$kernel" >> "$config"
+touch "$device"
+fixture_template=$tmp/missing
+reject 'missing template' check
+fixture_template=$device
+run check
+[[ ! -e $kernel && ! -e $state && ! -e $backup && ! -e $tmp/writes ]]
+cp "$tmp/backup-only" "$config"
 
 make_kernel A
 mkbootimg --header_version 4 --kernel "$kernel" --cmdline old_cmdline --output "$stock"
@@ -159,15 +171,18 @@ for fault in write flush readback; do
     digest=$(sha256sum < "$backup")
     printf 'device=%s\nsha256=%s\n' "$label" "${digest%% *}" | cmp - "$state/pending"
     label=boot_a
+    reject 'pending target mismatch' check
     reject 'pending target mismatch' flash
     reject 'refusing to replace' backup
     label=boot_b
     reject 'refusing to replace' backup
     printf X > "$backup"
+    reject 'recovery backup checksum mismatch' check
     reject 'recovery backup checksum mismatch' flash
     [[ $(wc -l < "$tmp/writes") == 1 && -s $state/pending ]]
     cp "$tmp/reference" "$backup"
     # A package downgrade replaces Image and invokes the same post hook.
+    run check
     make_kernel B
     fault=none
     run flash

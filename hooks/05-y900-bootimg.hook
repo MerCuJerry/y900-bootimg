@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = boot/Image
+
+[Action]
+Description = Checking Y900 boot configuration...
+When = PreTransaction
+Exec = /usr/bin/y900-bootimg check
+AbortOnFail

@@ -123,25 +123,40 @@ save_backup() (
     echo "Backup verified: $backup"
 )
 
-write_marker() {
+marker() {
+    local digest=$1
+    printf 'device=%s\nsha256=%s\n' "$target" "${digest%% *}"
+}
+
+check_flash_config() {
+    local dir
+    dir=$(dirname "$backup")
+    [[ -d $dir && -w $dir ]] || die "backup directory unavailable: $dir"
+    [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
+    if [[ -e $state/pending ]]; then
+        grep -Fxq "device=$target" "$state/pending" ||
+            die "pending target mismatch or legacy marker; check device before retrying"
+        [[ -f $backup && -r $backup ]] || die "missing recovery backup: $backup"
+    else
+        [[ -r $template && ( -b $template || -f $template ) ]] || die "missing template: $template"
+    fi
+}
+
+check_recovery() {
     local digest
-    digest=$(<"$work/digest")
-    printf 'device=%s\nsha256=%s\n' "$target" "${digest%% *}" > "$work/marker"
+    digest=$(sha256sum < "$1")
+    marker "$digest" | cmp -s - "$state/pending" || die "recovery backup checksum mismatch"
 }
 
 flash() {
     local expected candidate=$work/boot.img
     local pending=$state/pending
-    [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
+    check_flash_config
     if [[ -e $pending ]]; then
-        grep -Fxq "device=$target" "$pending" ||
-            die "pending target mismatch or legacy marker; check device before retrying"
         # Never derive recovery metadata from a partially written partition.
         echo "Unfinished flash. Keeping $backup and using it as the template." >&2
         cp -- "$backup" "$work/current"
-        sha256sum < "$work/current" > "$work/digest"
-        write_marker
-        cmp -s "$work/marker" "$pending" || die "recovery backup checksum mismatch"
+        check_recovery "$work/current"
         template=$work/current
     else
         read_partition "$device" "$work/current"
@@ -156,7 +171,7 @@ flash() {
             [[ $? == 1 ]] || die "cannot compare boot images"
         fi
         save_backup
-        write_marker
+        marker "$(<"$work/digest")" > "$work/marker"
         mv -T "$work/marker" "$pending"
         sync -f "$state"
     fi
@@ -183,7 +198,8 @@ cleanup() {
 }
 
 main() {
-    [[ $# == 1 && ( $1 == flash || $1 == backup ) ]] || die "usage: y900-bootimg flash | backup"
+    [[ $# == 1 && ( $1 == check || $1 == flash || $1 == backup ) ]] ||
+        die "usage: y900-bootimg check | flash | backup"
     # Do not inherit a flash target from the calling environment.
     local target device= template= kernel=
     backup=/boot/boot.img.bak
@@ -191,7 +207,7 @@ main() {
     source "$config"
     [[ $device == /* ]] || die "set device to an absolute path in $config"
     [[ $backup == /* ]] || die "set backup to an absolute path in $config"
-    if [[ $1 == flash ]]; then
+    if [[ $1 != backup ]]; then
         [[ $template == /* ]] || die "set template to an absolute path in $config"
         [[ $kernel == /* ]] || die "set kernel to an absolute path in $config"
     fi
@@ -199,13 +215,21 @@ main() {
     [[ ! $backup -ef $config && $backup != "${kernel:-}" && $backup != "${template:-}" &&
        ! $backup -ef ${kernel:-} && ! $backup -ef ${template:-} ]] || die "backup aliases an input"
     check_board
-    install -dm700 "$state"
-    exec 9>"$state/lock"
-    flock -n 9 || die "another operation is active"
     # Never overwrite a protected backup left by a pre-upgrade installation.
     if compgen -G "$state/*/pending" >/dev/null; then
         die "legacy pending marker found; finish recovery with the previous version"
     fi
+    if [[ $1 == check ]]; then
+        # The transaction may install Image for the first time.
+        check_flash_config
+        if [[ -e $state/pending ]]; then
+            check_recovery "$backup"
+        fi
+        return
+    fi
+    install -dm700 "$state"
+    exec 9>"$state/lock"
+    flock -n 9 || die "another operation is active"
     work=$(mktemp -d "$state/work.XXXXXXXX")
     trap "cleanup $1" EXIT
     local tool
