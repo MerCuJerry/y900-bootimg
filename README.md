@@ -32,8 +32,10 @@ sudo avbtool extract_vbmeta_image --image stock.img --output /etc/y900-boot.vbme
 
 boot_b 的状态目录是 `/var/lib/y900-bootimg/`，boot_a 使用其下的 `boot_a/`。pacman 事务前按运行中内核版本备份模块到状态目录的 `modules/`，同版本只保留首次副本。连续升级未重启时，运行中的内核可能与上一份分区不同。
 
-刷写失败时不要重启。pacman 不会撤销已安装的包。检查备份后执行回退。若已无法启动，需外部救援。
+写入、刷新缓存或回读比对失败时，自动尝试一次回退。先校验备份 SHA-256 与镜像结构，再写回并逐字节回读。恢复成功后清除 `pending`，更新仍返回失败。pacman 不会撤销已安装的包，重启前需恢复与旧内核匹配的模块。
+
+回退失败会保留 `pending` 并阻止后续更新。**不要重启**。检查设备和备份后手动执行 `sudo y900-bootimg rollback`。断电或进程被终止时无法保证自动回退，若已无法启动，需外部救援。
 
 ## 验证
 
-安装 android-tools 和 Python 3 后用 `bash tests/update.sh` 检查三种来源、损坏模板、重复更新、恢复及回读失败。仅使用临时文件。最后一项故意损坏模拟分区，预期 cmp 报告差异。
+安装 android-tools 和 Python 3 后用 `bash tests/update.sh` 检查三种来源、损坏模板、重复更新、恢复及回读失败。仅使用临时文件。故障注入覆盖写入错误、刷新错误、回读不一致、备份损坏和回退失败。

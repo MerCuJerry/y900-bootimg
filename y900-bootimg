@@ -82,11 +82,20 @@ check_snapshot() {
 }
 
 flash() {
-    check_template "$1"
-    dd if="$1" of="$device" bs=1M conv=notrunc,fsync status=none
-    blockdev --flushbufs "$device"
+    # Bash disables errexit inside functions used as conditional tests.
+    dd if="$1" of="$device" bs=1M conv=notrunc,fsync status=none || return 1
+    blockdev --flushbufs "$device" || return 1
     cmp "$1" "$device"
 }
+
+restore_previous() (
+    trap 'echo "CRITICAL: rollback incomplete on $device. Do not reboot." >&2' EXIT
+    check_snapshot "$previous"
+    flash "$previous"
+    rm -f "$state/pending"
+    trap - EXIT
+    echo "Previous $device restored. Restore matching modules before reboot." >&2
+)
 
 build_image() (
     [[ ! $output -ef $kernel && ! $output -ef $template ]] || die "output aliases an input"
@@ -115,10 +124,15 @@ update() {
         echo "$device already current"
         return
     fi
+    check_template "$output"
     save_previous
     touch "$state/pending"
     sync -f "$state"
-    flash "$output"
+    if ! flash "$output"; then
+        echo "Update failed on $device. Attempting rollback." >&2
+        restore_previous
+        return 1
+    fi
     rm "$state/pending"
     echo "$device verified"
 }
@@ -151,10 +165,7 @@ main() {
         return
     fi
     if [[ $1 == rollback ]]; then
-        check_snapshot "$previous"
-        flash "$previous"
-        rm -f "$state/pending"
-        echo "Previous $device restored. Restore matching modules before reboot."
+        restore_previous
         return
     fi
     [[ ! -e $state/pending ]] || die "unfinished flash; inspect backup and run rollback"

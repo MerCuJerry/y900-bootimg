@@ -1,5 +1,5 @@
 pkgname=y900-bootimg
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Automatic boot partition updates for Lenovo Y900 Linux'
 arch=(aarch64)
