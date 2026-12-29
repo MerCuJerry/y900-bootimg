@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = boot/Image
+
+[Action]
+Description = Y900 boot image (pre-transaction)
+When = PreTransaction
+Exec = /usr/bin/y900-bootimg hook-pre
+AbortOnFail

@@ -1,0 +1,11 @@
+# makepkg
+/pkg/
+/src/
+*.pkg.tar*
+*.src.tar*
+/*.log
+
+# Local kernel and boot images
+/Image
+*.img
+*.vbmeta

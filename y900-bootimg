@@ -1,0 +1,181 @@
+#!/usr/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/usr/bin
+state=/var/lib/y900-bootimg
+size=100663296
+output=/boot/boot.img
+
+die() {
+    echo "y900-bootimg: $*" >&2
+    exit 1
+}
+
+check_board() {
+    (( EUID == 0 )) || die "root required"
+    for mode in --chroot --container; do
+        if systemd-detect-virt --quiet "$mode"; then
+            die "refusing virtualized environment"
+        else
+            [[ $? == 1 ]] || die "cannot determine environment"
+        fi
+    done
+    grep -Fxzq 'lenovo,y900' /proc/device-tree/compatible || die "unexpected board"
+    [[ -b $device && $(blockdev --getsize64 "$device") == "$size" ]] || die "invalid target"
+    local label
+    label=$(lsblk -dnro PARTLABEL "$device")
+    case "$label" in
+        boot_b) ;;
+        boot_a) state=$state/boot_a ;;
+        *) die "expected boot_a or boot_b" ;;
+    esac
+    [[ $(blockdev --getro "$device") == 0 ]] || die "read-only partition"
+}
+
+check_template() {
+    local args
+    [[ -f $1 && $(stat -Lc %s "$1") == "$size" ]] || die "unexpected image size"
+    args=$(unpack_bootimg --boot_img "$1" --out "$work/unpacked" --format mkbootimg)
+    [[ " $args " == *" --header_version 4 "* ]] || die "expected Android boot v4"
+    [[ -s $work/unpacked/kernel && ! -s $work/unpacked/ramdisk ]] || die "invalid kernel or non-empty ramdisk"
+    avbtool info_image --image "$1" > "$work/info"
+    grep -Eq '^Footer version:[[:space:]]+1[.]0$' "$work/info" || die "expected AVB footer v1.0"
+}
+
+read_partition() {
+    [[ $(blockdev --getsize64 "$1") == "$size" ]] || die "invalid boot partition size"
+    dd if="$1" of="$2" bs=1M status=none
+    check_template "$2"
+}
+
+prepare_vbmeta() {
+    local src=$template
+    if [[ -f $work/current && $template -ef $device ]]; then
+        src=$work/current
+    elif [[ -b $src ]]; then
+        read_partition "$src" "$work/source"
+        src=$work/source
+    elif [[ -f $src ]]; then
+        if [[ $(head -c 4 "$src") == AVB0 ]]; then
+            cp -- "$src" "$work/vbmeta"
+            avbtool info_image --image "$work/vbmeta" >/dev/null
+            return
+        fi
+        check_template "$src"
+    else
+        die "missing boot image or VBMeta: $src"
+    fi
+    avbtool extract_vbmeta_image --image "$src" --output "$work/vbmeta"
+}
+
+save_previous() {
+    cmp "$device" "$work/current"
+    sha256sum < "$work/current" > "$work/hash"
+    mv -T "$work/hash" "$previous.sha256"
+    mv -T "$work/current" "$previous"
+    sync -f "$state"
+}
+
+check_snapshot() {
+    sha256sum < "$1" | cmp - "$1.sha256" || die "snapshot checksum mismatch"
+    check_template "$1"
+}
+
+flash() {
+    check_template "$1"
+    dd if="$1" of="$device" bs=1M conv=notrunc,fsync status=none
+    blockdev --flushbufs "$device"
+    cmp "$1" "$device"
+}
+
+build_image() (
+    [[ ! $output -ef $kernel && ! $output -ef $template ]] || die "output aliases an input"
+    [[ -f $kernel && $(stat -Lc %s "$kernel") -ge 64 &&
+       $(dd if="$kernel" bs=1 skip=56 count=4 status=none) == ARMd ]] ||
+        die "expected uncompressed arm64 Image"
+    local candidate
+    candidate=$(mktemp "$output.XXXXXXXX")
+    trap 'rm -f -- "$candidate"' EXIT
+    prepare_vbmeta
+    mkbootimg --header_version 4 --kernel "$kernel" --cmdline '' --output "$candidate"
+    avbtool append_vbmeta_image --image "$candidate" --partition_size "$size" \
+        --vbmeta_image "$work/vbmeta"
+    check_template "$candidate"
+    cmp "$kernel" "$work/unpacked/kernel"
+    avbtool extract_vbmeta_image --image "$candidate" --output "$work/repacked"
+    cmp "$work/vbmeta" "$work/repacked"
+    sync "$candidate"
+    mv -T "$candidate" "$output"
+)
+
+update() {
+    read_partition "$device" "$work/current"
+    build_image
+    if cmp -s "$output" "$work/current"; then
+        echo "$device already current"
+        return
+    fi
+    save_previous
+    touch "$state/pending"
+    sync -f "$state"
+    flash "$output"
+    rm "$state/pending"
+    echo "$device verified"
+}
+
+main() {
+    case ${1:-} in
+        build|update|rollback|hook-pre|hook-post) ;;
+        *) die "usage: y900-bootimg build | update | rollback" ;;
+    esac
+    [[ $# == 1 ]] || die "unexpected arguments"
+    local lock=$state/lock
+    source /etc/y900-bootimg.conf
+    [[ ${device:-} == /* ]] || die "configure device in /etc/y900-bootimg.conf (check .pacnew)"
+    if [[ $1 != rollback ]]; then
+        [[ ${kernel:-} == /* && ${template:-} == /* ]] ||
+            die "configure kernel and template in /etc/y900-bootimg.conf (check .pacnew)"
+    fi
+    if [[ $1 != build ]]; then
+        check_board
+    fi
+    previous=$state/previous.img
+    install -dm700 "$state"
+    exec 9>"$lock"
+    flock -n 9 || die "another operation is active"
+    work=$(mktemp -d "$state/work.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    if [[ $1 == build ]]; then
+        build_image
+        echo "Created $output"
+        return
+    fi
+    if [[ $1 == rollback ]]; then
+        check_snapshot "$previous"
+        flash "$previous"
+        rm -f "$state/pending"
+        echo "Previous $device restored. Restore matching modules before reboot."
+        return
+    fi
+    [[ ! -e $state/pending ]] || die "unfinished flash; inspect backup and run rollback"
+    if [[ $1 == hook-pre ]]; then
+        prepare_vbmeta
+        local release modules
+        release=$(uname -r)
+        modules=/usr/lib/modules/$release
+        [[ $(df -B1 --output=avail /boot | tail -1) -ge $size ]] || die "insufficient /boot space"
+        if [[ -d $modules && ! -e $state/modules/$release ]]; then
+            mkdir -p "$state/modules"
+            cp -a "$modules" "$work/$release"
+            mv -T "$work/$release" "$state/modules/$release"
+        fi
+        [[ $(df -B1 --output=avail "$state" | tail -1) -ge $((3*size)) ]] || die "insufficient backup space"
+        sync -f "$state"
+        return
+    fi
+    update
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
